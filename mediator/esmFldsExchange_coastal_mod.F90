@@ -12,6 +12,7 @@ module esmFldsExchange_coastal_mod
   use med_internalstate_mod , only : compocn
   use med_internalstate_mod , only : compwav
   use med_internalstate_mod , only : compice
+  use med_internalstate_mod , only : comprof
   use med_internalstate_mod , only : ncomps
   use med_internalstate_mod , only : coupling_mode
 
@@ -50,6 +51,7 @@ module esmFldsExchange_coastal_mod
     logical           :: ocn_present  = .false.
     logical           :: wav_present  = .false.
     logical           :: ice_present  = .false.
+    logical           :: rof_present  = .false.
   end type
 
 !===============================================================================
@@ -332,7 +334,23 @@ contains
       deallocate(S_flds)
     end if
 
-
+    ! ---------------------------------------------------------------------
+    ! to ocn: river discharge from rof (one-way NWM forcing via dnwm)
+    ! river_volume_flux is a UFS-custom standard name (not in the default NUOPC
+    ! field dictionary). The mediator runs on PETs that need not host the dnwm
+    ! (ROF) or SCHISM (OCN) caps that register it, so MED must add it to the
+    ! dictionary here -- guarded by HasEntry since the SCHISM cap already adds it
+    ! on the OCN PETs -- before med.F90 AdvertiseFields advertises it (otherwise
+    ! NUOPC_Advertise aborts "river_volume_flux is not a StandardName").
+    ! ---------------------------------------------------------------------
+    if (coastal_attr%rof_present .and. coastal_attr%ocn_present) then
+      if (.not. NUOPC_FieldDictionaryHasEntry('river_volume_flux', rc=rc)) then
+         call NUOPC_FieldDictionaryAddEntry('river_volume_flux', canonicalUnits='m3 s-1', rc=rc)
+         if (chkerr(rc,__LINE__,u_FILE_u)) return
+      end if
+      call addfld_from(comprof, 'river_volume_flux')
+      call addfld_to(compocn, 'river_volume_flux')
+    end if
 
     call ESMF_LogWrite(trim(subname)//": done", ESMF_LOGMSG_INFO)
 
@@ -712,6 +730,24 @@ contains
     ! END FIELDS FROM ICE (compice)
     !======================================================================
 
+    !======================================================================
+    ! FIELDS TO OCEAN (compocn) from ROF: river_volume_flux (m3 s-1)
+    ! One-way NWM river forcing. mapfcopy (redistribution): the dnwm rof mesh
+    ! element ids equal SCHISM global element ids (the redist contract), so the
+    ! volumetric m3/s value is copied per element with NO area weighting.
+    !======================================================================
+    if (coastal_attr%rof_present .and. coastal_attr%ocn_present) then
+      fldname = 'river_volume_flux'
+      if (fldchk(is_local%wrap%FBExp(compocn),trim(fldname),rc=rc) .and. &
+          fldchk(is_local%wrap%FBImp(comprof,comprof),trim(fldname),rc=rc) &
+         ) then
+         call addmap_from(comprof, trim(fldname), compocn, &
+              mapfcopy, coastal_attr%mapnorm, 'unset')
+         call addmrg_to(compocn, trim(fldname), &
+              mrg_from=comprof, mrg_fld=trim(fldname), mrg_type='copy')
+      end if
+    end if
+
   end subroutine esmFldsExchange_coastal_init
 
   !-----------------------------------------------------------------------------
@@ -769,6 +805,13 @@ contains
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
     if (isPresent .and. isSet) then
        if (trim(cvalue) /= 'sice') coastal_attr%ice_present = .true.
+    end if
+
+    call NUOPC_CompAttributeGet(gcomp, name='ROF_model', &
+       value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       if (trim(cvalue) /= 'srof') coastal_attr%rof_present = .true.
     end if
 
     !----------------------------------------------------------
